@@ -1,4 +1,4 @@
-name: Build Comfy Kitchen Windows - MSVC permissive workaround
+name: Build Comfy Kitchen Windows - CUTLASS permissive fix
 on:
   workflow_dispatch:
 permissions:
@@ -25,9 +25,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: comfy-kitchen-win-x64-msvc-permissive-cuda${{ matrix.cuda }}-${{ hashFiles('setup.py', 'comfy_kitchen/backends/cuda/**') }}
+          key: comfy-kitchen-win-x64-cutlass-permissive-v2-cuda${{ matrix.cuda }}-${{ hashFiles('setup.py', 'comfy_kitchen/backends/cuda/**') }}
           restore-keys: |
-            comfy-kitchen-win-x64-msvc-permissive-cuda${{ matrix.cuda }}-
+            comfy-kitchen-win-x64-cutlass-permissive-v2-cuda${{ matrix.cuda }}-
       - name: Install Ninja and ccache
         shell: pwsh
         run: |
@@ -48,11 +48,8 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "VCToolsVersion=$env:VCToolsVersion"
-
           $compiler = Get-Command cl.exe -ErrorAction Stop
-
           Write-Host "MSVC compiler: $($compiler.Source)"
-          Write-Host 'MSVC compiler detected successfully'
       - name: Setup Python 3.14
         uses: actions/setup-python@v5
         with:
@@ -62,7 +59,6 @@ jobs:
         run: |
           "CUDA_HOME=$env:CUDA_PATH" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "CMAKE_GENERATOR=Ninja" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "CMAKE_CUDA_FLAGS=-Xcompiler=/permissive" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "CXXFLAGS=/permissive" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "COMFY_KITCHEN_BUILD_NO_HIP=1" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "COMFY_CUDA_ARCHS=100f;120f" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
@@ -71,7 +67,7 @@ jobs:
           "CCACHE_DIR=$env:GITHUB_WORKSPACE\.ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "COMFY_CUDA_COMPILER_LAUNCHER=ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "COMFY_CXX_COMPILER_LAUNCHER=ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Limit CMake parallel jobs to two
+      - name: Apply runner-local build fixes
         shell: pwsh
         run: |
           $file = (Resolve-Path 'setup.py').Path
@@ -85,18 +81,28 @@ jobs:
           $assertion = 'assert build_cmd[-2:] == ["--parallel", "2"], f"Unexpected CMake parallelism: {build_cmd}"'
           $source = $source.Replace($anchor, "$anchor`n        $assertion`n        print(f'Verified CMake build command: {build_cmd}', flush=True)")
           [System.IO.File]::WriteAllText($file, $source)
-          Write-Host 'CMake parallel jobs capped at 2'
+          # Append the option directly to the CUDA object target, after its existing options.
+          $cmakeFile = (Resolve-Path 'comfy_kitchen/backends/cuda/CMakeLists.txt').Path
+          $cmakeText = [System.IO.File]::ReadAllText($cmakeFile)
+          if (-not $cmakeText.Contains('comfy_kitchen_cuda_kernels')) { throw 'Expected CUDA kernel target missing' }
+          $patch = @'
+          
+          # Runner-local MSVC/CUTLASS compatibility workaround.
+          if(MSVC)
+            target_compile_options(comfy_kitchen_cuda_kernels PRIVATE
+              "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/permissive>")
+          endif()
+          '@
+          [System.IO.File]::AppendAllText($cmakeFile, "`n$patch`n")
+          Write-Host 'Applied CUDA target /permissive and two-job CMake limit'
       - name: Build wheel
         shell: pwsh
         run: |
           nvcc --version
-          Write-Host "CMAKE_CUDA_FLAGS=$env:CMAKE_CUDA_FLAGS"
-          Write-Host "CXXFLAGS=$env:CXXFLAGS"
           python -m pip install --upgrade pip setuptools wheel nanobind cmake ninja pefile
           if ($LASTEXITCODE -ne 0) { throw 'Build dependency installation failed' }
           python setup.py bdist_wheel --no-hip
           $buildExit = $LASTEXITCODE
-          # Preserve the original compiler/build failure; do not mask it with diagnostics.
           if ($buildExit -ne 0) { throw "Wheel build failed (exit code $buildExit); see compiler errors above" }
           $ninjaFiles = @(Get-ChildItem -Path build -Filter build.ninja -Recurse -File -ErrorAction SilentlyContinue)
           if ($ninjaFiles.Count -eq 0) { throw 'No build.ninja found; cannot verify CUDA compiler flags' }
@@ -107,18 +113,16 @@ jobs:
               $commands = @(ninja -t commands 2>&1)
               if ($LASTEXITCODE -ne 0) { throw "ninja -t commands failed in $($ninja.DirectoryName)" }
               foreach ($line in $commands) {
-                if ($line -notmatch '(?i)nvcc(?:\.exe)?') { continue }
+                if ($line -notmatch '(?i)nvcc(?:\.exe)?' -or $line -notmatch '(?i)\.cu(?:\s|\")') { continue }
                 $checked++
+                if ($line -notmatch '(?i)-Xcompiler[= ]/?permissive(?:\s|$|\")') { throw "Missing NVCC host /permissive option: $line" }
                 $switches = [regex]::Matches($line, '(?i)(?:-Xcompiler[= ]|/)(?:/)?permissive-?')
-                if ($switches.Count -eq 0) { throw "Missing permissive host flag in NVCC command: $line" }
-                $last = $switches[$switches.Count - 1].Value
-                if ($last -match 'permissive-$') { throw "Strict permissive- flag overrides workaround: $line" }
-                if ($line -notmatch '(?i)-Xcompiler[= ]/?permissive(?:\s|$|\")') { throw "Missing explicit -Xcompiler=/permissive in NVCC command: $line" }
+                if ($switches.Count -eq 0 -or $switches[$switches.Count - 1].Value -match 'permissive-$') { throw "Strict /permissive- overrides workaround: $line" }
               }
             } finally { Pop-Location }
           }
-          if ($checked -eq 0) { throw 'No NVCC compilation commands found to verify' }
-          Write-Host "Verified $checked NVCC commands: /permissive present with no later explicit /permissive-"
+          if ($checked -eq 0) { throw 'No NVCC CUDA commands found to verify' }
+          Write-Host "Verified $checked CUDA compilation commands with /permissive"
       - name: Verify wheel
         shell: pwsh
         run: |
@@ -150,6 +154,6 @@ jobs:
       - name: Upload Windows wheel
         uses: actions/upload-artifact@v4
         with:
-          name: comfy-kitchen-win-x64-msvc-permissive-cuda-${{ matrix.cuda }}-py314
+          name: comfy-kitchen-win-x64-cutlass-permissive-cuda-${{ matrix.cuda }}-py314
           path: dist/*.whl
           if-no-files-found: error
