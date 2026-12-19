@@ -48,9 +48,10 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "VCToolsVersion=$env:VCToolsVersion"
-          if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw 'MSVC compiler not found' }
-          # /Bv prints compiler details but exits with D8003 without a source file.
-          cl.exe /Bv 2>&1 | Out-Host
+
+          $compiler = Get-Command cl.exe -ErrorAction Stop
+
+          Write-Host "MSVC compiler: $($compiler.Source)"
           Write-Host 'MSVC compiler detected successfully'
       - name: Setup Python 3.14
         uses: actions/setup-python@v5
