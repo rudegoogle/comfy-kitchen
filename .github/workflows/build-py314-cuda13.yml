@@ -1,14 +1,11 @@
-name: Build Comfy Kitchen Windows - Python 3.14 CUDA 13.4 and 13.5
-
+name: Build Comfy Kitchen Windows - MSVC 14.43 test
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   windows:
-    name: Windows x64 CUDA ${{ matrix.cuda }}
+    name: Windows x64 CUDA ${{ matrix.cuda }} MSVC 14.43
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -20,43 +17,56 @@ jobs:
       - name: Enable Git long paths
         shell: pwsh
         run: git config --global core.longpaths true
-
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           submodules: recursive
-
       - name: Restore compiler cache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: comfy-kitchen-win-x64-cuda${{ matrix.cuda }}-${{ hashFiles('setup.py', 'comfy_kitchen/backends/cuda/**') }}
+          key: comfy-kitchen-win-x64-msvc143-cuda${{ matrix.cuda }}-${{ hashFiles('setup.py', 'comfy_kitchen/backends/cuda/**') }}
           restore-keys: |
-            comfy-kitchen-win-x64-cuda${{ matrix.cuda }}-
-
+            comfy-kitchen-win-x64-msvc143-cuda${{ matrix.cuda }}-
       - name: Install Ninja and ccache
         shell: pwsh
         run: |
           choco install ninja ccache --no-progress --yes
           if ($LASTEXITCODE -ne 0) { throw 'Chocolatey installation failed' }
-          $ccache = Get-Command ccache -ErrorAction SilentlyContinue
-          if (-not $ccache) { throw 'ccache is not available in PATH' }
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) { throw 'ccache not in PATH' }
           ccache --version
-
       - name: Install CUDA toolkit
         uses: mjun0812/setup-cuda@v1
         with:
           version: ${{ matrix.toolkit }}
           method: network
-
-      - name: Setup MSVC
+      - name: Check MSVC 14.43 availability
+        shell: pwsh
+        run: |
+          $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise'
+          $root = Join-Path $vs 'VC\Tools\MSVC'
+          if (-not (Test-Path $root)) { throw "MSVC tools directory missing: $root" }
+          Get-ChildItem $root -Directory | Select-Object -ExpandProperty Name
+          $found = @(Get-ChildItem $root -Directory | Where-Object { $_.Name -like '14.43.*' })
+          if ($found.Count -eq 0) {
+            throw 'MSVC 14.43 is not preinstalled on this runner. Install the 14.43 VS component or use a runner image containing it; refusing to silently use 14.44.'
+          }
+      - name: Setup MSVC 14.43
         uses: ilammy/msvc-dev-cmd@v1
-
+        with:
+          arch: x64
+          toolset: '14.43'
+      - name: Verify selected MSVC
+        shell: pwsh
+        run: |
+          Write-Host "VCToolsVersion=$env:VCToolsVersion"
+          if (-not $env:VCToolsVersion.StartsWith('14.43.')) { throw "Wrong MSVC toolset: $env:VCToolsVersion" }
+          cl.exe /Bv
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC verification failed' }
       - name: Setup Python 3.14
         uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-
       - name: Configure build environment
         shell: pwsh
         run: |
@@ -69,16 +79,15 @@ jobs:
           "CCACHE_DIR=$env:GITHUB_WORKSPACE\.ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "COMFY_CUDA_COMPILER_LAUNCHER=ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "COMFY_CXX_COMPILER_LAUNCHER=ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: Build wheel
         shell: pwsh
         run: |
           nvcc --version
           python -m pip install --upgrade pip setuptools wheel nanobind cmake ninja pefile
+          if ($LASTEXITCODE -ne 0) { throw 'Build dependency installation failed' }
           python setup.py bdist_wheel --no-hip
           if ($LASTEXITCODE -ne 0) { throw 'Wheel build failed' }
-
-      - name: Verify CUDA extension and stable ABI linkage
+      - name: Verify wheel
         shell: pwsh
         run: |
           @'
@@ -100,20 +109,15 @@ jobs:
               print(wheel.name)
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Wheel verification failed' }
-
       - name: Cache statistics
         if: always()
         shell: pwsh
         run: |
-          if (Get-Command ccache -ErrorAction SilentlyContinue) {
-            ccache --show-stats
-          } else {
-            Write-Host 'ccache unavailable; skipping statistics'
-          }
-
+          if (Get-Command ccache -ErrorAction SilentlyContinue) { ccache --show-stats }
+          else { Write-Host 'ccache unavailable; skipping statistics' }
       - name: Upload Windows wheel
         uses: actions/upload-artifact@v4
         with:
-          name: comfy-kitchen-windows-x64-cuda-${{ matrix.cuda }}-py314
+          name: comfy-kitchen-win-x64-msvc143-cuda-${{ matrix.cuda }}-py314
           path: dist/*.whl
           if-no-files-found: error
