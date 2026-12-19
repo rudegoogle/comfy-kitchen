@@ -1,0 +1,88 @@
+name: Build Comfy Kitchen Windows - Python 3.14 CUDA 13.4 and 13.5
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 CUDA ${{ matrix.cuda }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {cuda: '13.4', toolkit: '13.4.1'}
+          - {cuda: '13.5', toolkit: '13.5.1'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: comfy-kitchen-win-x64-cuda${{ matrix.cuda }}-${{ hashFiles('setup.py', 'comfy_kitchen/backends/cuda/**') }}
+          restore-keys: |
+            comfy-kitchen-win-x64-cuda${{ matrix.cuda }}-
+      - name: Install Ninja and ccache
+        shell: pwsh
+        run: choco install ninja ccache --no-progress --yes
+      - name: Install CUDA toolkit
+        uses: mjun0812/setup-cuda@v1
+        with:
+          version: ${{ matrix.toolkit }}
+          method: network
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Configure build environment
+        shell: pwsh
+        run: |
+          "CUDA_HOME=$env:CUDA_PATH" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_GENERATOR=Ninja" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "COMFY_KITCHEN_BUILD_NO_HIP=1" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "COMFY_CUDA_ARCHS=100f;120f" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "MAX_JOBS=2" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "NVCC_THREADS=2" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CCACHE_DIR=$env:GITHUB_WORKSPACE\.ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "COMFY_CUDA_COMPILER_LAUNCHER=ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "COMFY_CXX_COMPILER_LAUNCHER=ccache" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build wheel
+        shell: pwsh
+        run: |
+          nvcc --version
+          python -m pip install --upgrade pip setuptools wheel nanobind cmake ninja pefile
+          python setup.py bdist_wheel --no-hip
+      - name: Verify CUDA extension and stable ABI linkage
+        shell: pwsh
+        run: |
+          @'
+          import re, zipfile
+          from pathlib import Path
+          import pefile
+          wheels = list(Path('dist').glob('*.whl'))
+          assert wheels, 'No wheels produced'
+          for wheel in wheels:
+              with zipfile.ZipFile(wheel) as z:
+                  extensions = [n for n in z.namelist() if n.startswith('comfy_kitchen/backends/cuda/_C') and n.endswith('.pyd')]
+                  assert extensions, f'CUDA extension missing: {wheel}'
+                  if 'abi3' in wheel.name:
+                      for n in extensions:
+                          pe = pefile.PE(data=z.read(n))
+                          imports = {x.dll.decode('ascii', 'replace').lower() for x in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', [])}
+                          assert 'python3.dll' in imports, f'{n}: missing python3.dll'
+                          assert not any(re.fullmatch(r'python3\d+\.dll', x) for x in imports), f'{n}: version-specific Python DLL'
+              print(wheel.name)
+          '@ | python -
+      - name: Cache statistics
+        if: always()
+        shell: pwsh
+        run: ccache --show-stats
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comfy-kitchen-windows-x64-cuda-${{ matrix.cuda }}-py314
+          path: dist/*.whl
+          if-no-files-found: error
