@@ -1,0 +1,84 @@
+name: Sync Upstream Tags
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-tags:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Detect upstream repository
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PARENT=$(gh api "repos/${GITHUB_REPOSITORY}" \
+            --jq '.parent.full_name // empty')
+
+          if [ -z "$PARENT" ]; then
+            echo "::error::This repository is not a GitHub fork."
+            exit 1
+          fi
+
+          echo "Parent repository: $PARENT"
+          echo "repository=$PARENT" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch upstream tags into isolated namespace
+        env:
+          PARENT: ${{ steps.upstream.outputs.repository }}
+        run: |
+          git remote add upstream "https://github.com/${PARENT}.git"
+
+          git fetch --no-tags upstream \
+            '+refs/tags/*:refs/upstream-tags/*'
+
+      - name: Synchronize upstream tags only
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          count=0
+          skipped=0
+
+          while IFS= read -r ref; do
+            tag="${ref#refs/upstream-tags/}"
+            upstream_sha=$(git rev-parse "$ref")
+
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              local_sha=$(git rev-parse "refs/tags/$tag")
+
+              if [ "$local_sha" = "$upstream_sha" ]; then
+                echo "Already synchronized: $tag"
+              else
+                echo "::warning::Skipping conflicting tag: $tag"
+                skipped=$((skipped + 1))
+              fi
+
+              continue
+            fi
+
+            echo "Synchronizing: $tag"
+
+            git push origin \
+              "$ref:refs/tags/$tag"
+
+            count=$((count + 1))
+
+          done < <(
+            git for-each-ref \
+              --format='%(refname)' \
+              refs/upstream-tags/
+          )
+
+          echo "New tags synchronized: $count"
+          echo "Conflicting tags skipped: $skipped"
